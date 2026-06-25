@@ -1,65 +1,157 @@
-import Image from "next/image";
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Flight, FlightLeg } from "@/lib/types";
+import { fakeFlights } from "@/lib/fakeFlights";
+import { DashboardConstraints, DEFAULT_CONSTRAINTS, recomputeStatusForLegs } from "@/lib/constraints";
+import UploadForm from "@/components/UploadForm";
+import FlightDashboard from "@/components/FlightDashboard";
+import ConfirmDuplicateModal from "@/components/ConfirmDuplicateModal";
+import SettingsPanel from "@/components/SettingsPanel";
+
+type PendingDuplicate = {
+  employeeName: string;
+  leg: FlightLeg;
+  existingId: string;
+  existingName: string;
+  resolve: () => void;
+};
 
 export default function Home() {
+  const [flights, setFlights] = useState<Flight[]>(fakeFlights);
+  const [constraints, setConstraints] = useState<DashboardConstraints>(DEFAULT_CONSTRAINTS);
+  const [pendingDuplicate, setPendingDuplicate] = useState<PendingDuplicate | null>(null);
+
+  // Lets handleFlightParsed see the latest flights synchronously without
+  // re-subscribing every time the list changes.
+  const flightsRef = useRef(flights);
+  useEffect(() => {
+    flightsRef.current = flights;
+  }, [flights]);
+
+  // Status depends on the current constraints (budget, deadline, valid
+  // airports, etc), so it's derived at render time rather than stored —
+  // adjusting a constraint should re-flag every flight immediately.
+  const displayFlights = useMemo(
+    () => flights.map((f) => ({ ...f, status: recomputeStatusForLegs(f.legs, constraints) })),
+    [flights, constraints],
+  );
+
+  const handleFlightParsed = useCallback(
+    (employeeName: string, leg: FlightLeg): Promise<void> => {
+      return new Promise((resolve) => {
+        const existing = flightsRef.current.find(
+          (f) => f.employee_name.trim().toLowerCase() === employeeName.trim().toLowerCase(),
+        );
+
+        if (!existing) {
+          const newFlight: Flight = {
+            id: `upload_${Date.now()}`,
+            employee_name: employeeName,
+            legs: [leg],
+            status: recomputeStatusForLegs([leg], constraints),
+            approval_state: "pending",
+            updatedAt: new Date().toISOString(),
+          };
+          setFlights((prev) => [newFlight, ...prev]);
+          resolve();
+          return;
+        }
+
+        setPendingDuplicate({
+          employeeName,
+          leg,
+          existingId: existing.id,
+          existingName: existing.employee_name,
+          resolve,
+        });
+      });
+    },
+    [constraints],
+  );
+
+  const resolveDuplicate = (action: "add-leg" | "replace" | "cancel") => {
+    if (!pendingDuplicate) return;
+    const { leg, existingId, resolve } = pendingDuplicate;
+
+    if (action === "add-leg") {
+      setFlights((prev) =>
+        prev.map((f) => {
+          if (f.id !== existingId) return f;
+          const legs = [...f.legs, leg];
+          return {
+            ...f,
+            legs,
+            status: recomputeStatusForLegs(legs, constraints),
+            updatedAt: new Date().toISOString(),
+          };
+        }),
+      );
+    } else if (action === "replace") {
+      setFlights((prev) =>
+        prev.map((f) =>
+          f.id === existingId
+            ? {
+                ...f,
+                legs: [leg],
+                status: recomputeStatusForLegs([leg], constraints),
+                updatedAt: new Date().toISOString(),
+              }
+            : f,
+        ),
+      );
+    }
+
+    setPendingDuplicate(null);
+    resolve();
+  };
+
+  const handleUpdateApproval = (id: string, state: Flight["approval_state"]) => {
+    setFlights((prev) => prev.map((f) => (f.id === id ? { ...f, approval_state: state } : f)));
+  };
+
+  const handleSendChangeRequest = (id: string, message: string) => {
+    setFlights((prev) =>
+      prev.map((f) => (f.id === id ? { ...f, approval_state: "requested_change", lastRequestMessage: message } : f)),
+    );
+  };
+
+  const existingEmployeeNames = useMemo(
+    () => Array.from(new Set(flights.map((f) => f.employee_name))).sort(),
+    [flights],
+  );
+
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the page.tsx file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
+    <div className="min-h-screen bg-zinc-50">
+      <header className="border-b border-zinc-200 bg-white">
+        <div className="mx-auto max-w-6xl px-6 py-5">
+          <h1 className="text-xl font-semibold text-zinc-900">Flight Approval Dashboard</h1>
+          <p className="mt-1 text-sm text-zinc-500">
+            Offsite {constraints.offsiteStartDate} – {constraints.offsiteEndDate} · Budget $
+            {constraints.budgetLimit}/person · Arrive by {constraints.arrivalDeadlineTime} on the final day
           </p>
+          <SettingsPanel constraints={constraints} onChange={setConstraints} />
         </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={16}
-            />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
-        </div>
+      </header>
+
+      <main className="mx-auto max-w-6xl space-y-6 px-6 py-8">
+        <FlightDashboard
+          flights={displayFlights}
+          onUpdateApproval={handleUpdateApproval}
+          onSendChangeRequest={handleSendChangeRequest}
+          constraints={constraints}
+        />
+        <UploadForm onFlightParsed={handleFlightParsed} existingEmployeeNames={existingEmployeeNames} />
       </main>
+
+      {pendingDuplicate && (
+        <ConfirmDuplicateModal
+          employeeName={pendingDuplicate.existingName}
+          onAddLeg={() => resolveDuplicate("add-leg")}
+          onReplace={() => resolveDuplicate("replace")}
+          onCancel={() => resolveDuplicate("cancel")}
+        />
+      )}
     </div>
   );
 }
